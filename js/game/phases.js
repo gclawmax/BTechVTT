@@ -116,6 +116,11 @@ async function loadGameState() {
     ...(gameState.terrain_overrides ? { terrain_overrides: gameState.terrain_overrides } : {}),
     ...(gameState.elevation_overrides ? { elevation_overrides: gameState.elevation_overrides } : {}),
     ...(gameState.deployment_zones ? { deployment_zones: gameState.deployment_zones } : {}),
+    // CRITICAL: keep deployment_positions in the rebuilt state. The ready gate
+    // (handleReadyUp) and start gate (lobby deploymentsReady) compare it to
+    // rosters; dropping it here left every rejoining guest permanently
+    // "not ready" — "Place every BattleMech…" with a complete DB (issue #28).
+    ...(gameState.deployment_positions ? { deployment_positions: gameState.deployment_positions } : {}),
     ...(gameState.custom_scenario ? { custom_scenario: gameState.custom_scenario } : {}),
     ...(gameState.building_cf ? { building_cf: gameState.building_cf } : {}),
     ...(gameState.generated_smoke_hexes ? { generated_smoke_hexes: gameState.generated_smoke_hexes } : {}),
@@ -443,7 +448,14 @@ async function autoAdvanceAfterAiTurn(expectedKey = autoAdvanceStepKey()) {
 function scheduleActiveAiTurn() {
   const activeEntry = getActivePlayerRecord();
   const aiPhase = ['movement', 'reaction', 'weapon_attack', 'physical_attack', 'heat'].includes(currentGameState.phase);
-  if (!vsAiMode || !activeEntry?.is_ai || !aiPhase) return;
+  // One AI executor per match: the host page only. Every open page used to
+  // run every AI plan locally (vsAiMode is re-derived true for guests), so
+  // the two pages raced the same activation; the late submission 400'd and
+  // latched the activation — issue #28's frozen physical phase. Guests mirror
+  // server state for display; the host's submissions broadcast to them.
+  // shortcut: with the host page closed mid-match, AI turns idle (they only
+  // lapsed anyway before); revisit if hostless play becomes a real scenario.
+  if (!vsAiMode || !isHost || !activeEntry?.is_ai || !aiPhase) return;
 
   const turnKey = `${currentGameId}:${currentGameState.round}:${currentGameState.phase}:${currentGameState.active_player_id}`;
   if (failedAiTurnKey && failedAiTurnKey !== turnKey) failedAiTurnKey = null;
