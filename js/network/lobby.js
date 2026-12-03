@@ -382,10 +382,17 @@ async function loadLobbyUI() {
   // Update status
   const statusEl = document.getElementById('lobby-status');
   if (statusEl) {
-    const playerCount = players ? players.filter(p => p.role === 'player').length : 0;
+    // AI seats carry role:'player' + is_ai:true (create-coop.js). Coop AND
+    // vs-AI both run with vsAiMode=true, so the branch cannot tell them apart
+    // by that flag alone (issue #18: a full coop force read "3/2" because the
+    // AI teammate was counted as a player slot). Count humans honestly and
+    // name the AI separately; the vs-AI probe accepts either wording.
+    const humans = players ? players.filter(p => p.role === 'player' && !p.is_ai).length : 0;
+    const aiSeats = players ? players.filter(p => p.is_ai).length : 0;
+    const aiNote = aiSeats ? ` + ${aiSeats} AI teammate${aiSeats > 1 ? 's' : ''}` : '';
     statusEl.textContent = vsAiMode
-      ? `${playerCount}/2 players in lobby`
-      : `${playerCount}/2 human players in lobby${playerCount < 2 ? ' — waiting for an opponent' : ''}`;
+      ? `${humans}/2 human players in lobby${aiNote}`
+      : `${humans}/2 human players in lobby${humans < 2 ? ' — waiting for an opponent' : ''}`;
   }
 }
 

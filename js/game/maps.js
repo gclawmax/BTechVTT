@@ -334,7 +334,13 @@ function scenarioDeploymentZoneHexes(seat, state = null) {
   // team B on the other). Pre-coop modes have seat===force, so routing through
   // the team model is a no-op there; in coop it gives seat 2 (team A) the same
   // side as seat 1 instead of the enemy side.
-  const force = getCurrentTeamModel().forceOfSeat(seat) || String(seat);
+  // Resolution authority = the STATE WE WERE GIVEN: if it carries
+  // team_assignments, derive the force from them (mirrors SQL/163
+  // btech_coop_zone_contains). The currentTeamModel singleton is only a
+  // fallback for ta-less states — it lagged the lobby phase and made coop
+  // seat 2's deploy UI point at the enemy edge (issue #28).
+  const model = btParseTeamAssignments(state) ? btBuildTeamModel(state) : getCurrentTeamModel();
+  const force = model.forceOfSeat(seat) || String(seat);
   const authored = (state.deployment_zones || getMapDefinition(state.map_id || activeMapId).deployment_zones)?.[force];
   if (Array.isArray(authored)) return authored.filter(code => {
     const col = Number(String(code).slice(0, 2)), row = Number(String(code).slice(2, 4));

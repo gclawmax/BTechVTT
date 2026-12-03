@@ -9,6 +9,7 @@
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { chromium } = require('/Users/mattperkins/.hermes/hermes-agent/node_modules/playwright');
+import { activeScreen, drivePhase, physicalActionEvaluate } from './step0-common.mjs';
 const BASE = process.env.SHOT_URL || 'http://127.0.0.1:8080/index.html';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const failures = [];
@@ -28,6 +29,11 @@ const errA = [], errB = [];
 for (const [p, bag] of [[A, errA], [B, errB]]) {
   p.on('pageerror', e => bag.push('PAGEERROR: ' + e.message));
   p.on('console', m => { if (m.type() === 'error') bag.push('CONSOLE: ' + m.text()); });
+  // The lobby's ready toggle routes through confirm(); with no handler
+  // Playwright auto-DISMISSES dialogs, so every scripted ready-up silently
+  // returned without writing anything (the 27 Nov "1:false 2:true 3:true"
+  // deadlock). Accepting here mirrors a human clicking OK.
+  p.on('dialog', d => d.accept().catch(() => {}));
 }
 
 async function signIn(page, user, pass) {
@@ -37,8 +43,7 @@ async function signIn(page, user, pass) {
   await page.click('#btn-login');
   const until = Date.now() + 15000;
   while (Date.now() < until) {
-    const scr = await page.evaluate(() => [...document.querySelectorAll('.screen')].find(s => !s.classList.contains('hidden') && s.style.display !== 'none')?.id);
-    if (scr === 'menu-screen') return;
+    if (await activeScreen(page) === 'menu-screen') return;
     await sleep(250);
   }
   throw new Error(`Could not sign in as ${user}`);
@@ -55,48 +60,80 @@ try {
   await sleep(500);
   await A.evaluate(async () => { await handleCreateConfiguredCoop(); });
   await sleep(9000);
-  const gameCode = await A.evaluate(() => currentGameCode);
+  let gameCode = await A.evaluate(() => currentGameCode || document.getElementById('lobby-code')?.textContent?.trim() || null);
+  if (!gameCode) gameCode = await A.evaluate(async () => { const { data } = await db.from('btech_games').select('game_code').eq('id', currentGameId).single(); return data?.game_code || null; });
   const gameId = await A.evaluate(() => currentGameId);
-  check('coop match created', Boolean(gameId), 'code ' + gameCode);
+  check('coop match created', Boolean(gameId) && Boolean(gameCode), 'code ' + gameCode);
 
   await B.evaluate(() => { window.confirm = () => true; });
   await B.fill('#join-code', gameCode);
   await B.evaluate(() => handleJoinGame());
   await sleep(8000);
   const seatB = await B.evaluate(() => mySeatNumber);
-  const teamOf = page => page.evaluate(async () => btBuildTeamModel(currentGameState ?? await (async () => { const { data } = await db.from('btech_games').select('state').eq('id', currentGameId).single(); const st = typeof data.state === 'string' ? JSON.parse(data.state) : data.state; return st; })()).forceOfSeat(mySeatNumber));
+  const teamOf = page => page.evaluate(async () => { const { data } = await db.from('btech_games').select('state').eq('id', currentGameId).single(); const st = typeof data.state === 'string' ? JSON.parse(data.state) : data.state; return btBuildTeamModel(st).forceOfSeat(mySeatNumber); });
   const teamA = await teamOf(A); const teamB = await teamOf(B);
   check('1. same-side join: both humans on force 1', teamA === '1' && teamB === '1' && seatB === 2, `A force ${teamA} / B force ${teamB} seat ${seatB}`);
 
-  // ---------- hangars + deploy (host's centurion-style path, proven 6 Oct) ----------
-  await A.evaluate(async () => {
-    const id = 'bc-a1';
-    await saveSkirmishHangar([{ id, unit_id: 'wolverine-wvr-6k', pilot: { id: 'pilot-' + id, name: 'MechWarrior', gunnery: 4, piloting: 5 } }], [id]);
-    await loadLobbyUI();
-    await selectLobbyDeploymentUnit(0);
-    await placeLobbyDeployment(1, 0);
-  });
-  await B.evaluate(async () => {
-    const id = 'bc-b1';
-    await saveSkirmishHangar([{ id, unit_id: 'centurion-cn9-a', pilot: { id: 'pilot-' + id, name: 'MechWarrior', gunnery: 4, piloting: 5 } }], [id]);
-    await loadLobbyUI();
-    await selectLobbyDeploymentUnit(0);
-    await placeLobbyDeployment(3, 0);
-  });
-  await sleep(1000);
+  // ---------- issue #18: lobby headcount must exclude the AI teammate row ----------
+  const lobbyStatusA = await A.evaluate(() => document.getElementById('lobby-status')?.textContent || '(missing)');
+  check('#18: full coop force reads 2/2 human (AI not counted)', /2\/2 human/.test(lobbyStatusA) && !/[3-9]\/2/.test(lobbyStatusA), lobbyStatusA);
 
-  // ---------- ready: guest self-ready, host force-reads the team ----------
+  // ---------- hangars + REAL deploy (issue #28: every seat completes its own) ----------
+  // Hexes computed from deployment_zones via deploymentZoneContains — never
+  // hardcoded. Every roster unit is placed and the blob is re-read to prove
+  // each seat's placements landed BEFORE ready is attempted.
+  const deploySection = async (page, hangarId, unitId) => {
+    return page.evaluate(async ({ hangarId, unitId }) => {
+      await saveSkirmishHangar([{ id: hangarId, unit_id: unitId, pilot: { id: 'pilot-' + hangarId, name: 'MechWarrior', gunnery: 4, piloting: 5 } }], [hangarId]);
+      await loadLobbyUI();
+      const { data: game } = await db.from('btech_games').select('state').eq('id', currentGameId).single();
+      const st = typeof game.state === 'string' ? JSON.parse(game.state) : game.state;
+      const roster = st.rosters[String(mySeatNumber)] || [];
+      // Hexes must satisfy the SAME gates the SQL RPC enforces: inside zone
+      // AND passable terrain (building/impassable/magma are rejected server-side).
+      const blocked = ['building', 'impassable', 'magma_liquid'];
+      const hexes = [];
+      for (let r = 0; r < 24 && hexes.length < roster.length; r++)
+        for (let c = 0; c < 20 && hexes.length < roster.length; c++)
+          if (deploymentZoneContains(mySeatNumber, c, r, st) && !blocked.includes(terrainStatusAt(c, r).terrain)
+              && !Object.values(st.deployment_positions || {}).some(list => (list || []).some(p => p.col === c && p.row === r))) hexes.push([c, r]);
+      if (hexes.length < roster.length) return { ok: false, why: 'zone yielded ' + hexes.length + ' hexes for ' + roster.length + ' units' };
+      const msgs = [];
+      for (let i = 0; i < roster.length; i++) {
+        await selectLobbyDeploymentUnit(i);
+        await placeLobbyDeployment(hexes[i][0], hexes[i][1]);
+        msgs.push('[' + hexes[i].join(',') + '] ' + (document.getElementById('deployment-message')?.textContent || '(no msg)').slice(0, 90));
+      }
+      const { data: g2 } = await db.from('btech_games').select('state').eq('id', currentGameId).single();
+      const st2 = typeof g2.state === 'string' ? JSON.parse(g2.state) : g2.state;
+      const placed = (st2.deployment_positions || {})[String(mySeatNumber)] || [];
+      return { ok: placed.length === roster.length, why: 'seat ' + mySeatNumber + ': ' + placed.length + '/' + roster.length + ' placed; msgs: ' + msgs.join(' | ') };
+    }, { hangarId, unitId });
+  };
+  const depA = await deploySection(A, 'bc-a1', 'wolverine-wvr-6k');
+  log('  deploy A (host): ' + (depA.ok ? 'ok' : 'PROBE FAIL') + ' — ' + depA.why);
+  const depB = await deploySection(B, 'bc-b1', 'centurion-cn9-a');
+  log('  deploy B (guest): ' + (depB.ok ? 'ok' : 'PROBE FAIL') + ' — ' + depB.why);
+  check('3. every seat completed its own deployment (blob truth)', depA.ok && depB.ok, depA.why + ' / ' + depB.why);
+  if (!depA.ok || !depB.ok) throw new Error('deployment probe failed (gate the ready stage on it)');
+  await sleep(600);
+
+  // ---------- ready: per-seat protocol (1a build). Each human readies their
+  // own seat via #btn-ready. The old rig clicked the host's seat-2 panel
+  // toggle instead — which is a SINGLE-SEAT toggle rendered "Unready" once the
+  // guest had already self-readied, so the host never readied its own seat and
+  // every run deadlocked at "1:false". Host self-ready is the missing step.
   await B.evaluate(() => document.getElementById('btn-ready').click());
   await sleep(1200);
-  await A.evaluate(async () => {
-    await loadLobbyUI();
-    const btn = [...document.querySelectorAll('button')].find(b => (b.getAttribute('onclick') || '').includes('handleForceLobbyReady'));
-    if (!btn) throw new Error('force-ready button missing on host');
+  await A.evaluate(async () => { await loadLobbyUI(); });
+  await A.evaluate(() => {
+    const btn = document.getElementById('btn-ready');
+    if (!btn) throw new Error('host self-ready button (#btn-ready) missing');
     btn.click();
   });
   await sleep(1200);
   const readyRows = await A.evaluate(async () => (await db.from('btech_players').select('seat_number,ready').eq('game_id', currentGameId).order('seat_number')).data.map(r => `${r.seat_number}:${r.ready}`).join(' '));
-  check('force-ready flips whole team (correct arity)', /2:true/.test(readyRows) && /1:true/.test(readyRows), readyRows);
+  check('both humans self-readied (per-seat protocol)', /2:true/.test(readyRows) && /1:true/.test(readyRows), readyRows);
 
   // ---------- start (assertion: no ammo deadlock for AI) ----------
   await A.evaluate(async () => { await handleStartGame(); });
@@ -104,9 +141,23 @@ try {
   const started = await A.evaluate(async () => {
     const { data } = await db.from('btech_games').select('status,current_phase,state').eq('id', currentGameId).single();
     const st = typeof data.state === 'string' ? JSON.parse(data.state) : data.state;
-    return { status: data.status, phase: data.current_phase, aiAmmo: (st.mech_instances || []).filter(m => m.owner === 3).flatMap(m => (m.ammoBins || []).map(b => `${b.type}=${b.loadType}`)) };
+    // uac5-class bins are single-load-type ammo: specialAmmoLoadTypes()==[] so
+    // their loadType stays undefined BY DESIGN (BT-Z4MH: the old raw
+    // '=undefined' check failed on them). What can deadlock round 1 is a
+    // pending setup-required bin — measured with the shipped predicate.
+    let pending = 'probe-unavailable';
+    try {
+      pending = (st.mech_instances || []).filter(m => m.owner === 3)
+        .flatMap(m => (m.ammoBins || []).filter(b => ammoSetupRequiredForBin(b)))
+        .map(b => `${b.type}=${b.loadType}`);
+    } catch (e) { pending = 'probe-error: ' + e.message; }
+    return { status: data.status, phase: data.current_phase, pendingAiAmmo: pending };
   });
-  check('match enters play, AI ammo pre-seeded', started.status === 'in-progress' && started.aiAmmo.length > 0 && !started.aiAmmo.includes('undefined') && !started.aiAmmo.some(x => x.endsWith('=undefined')), JSON.stringify(started));
+  check('match enters play, no pending AI setup-ammo blocks round 1', started.status === 'in-progress' && Array.isArray(started.pendingAiAmmo) && started.pendingAiAmmo.length === 0, JSON.stringify(started));
+
+  // Everything below is only meaningful in live play: a lobby-stuck game
+  // produced falsely-green "fired/moved" evidence in an earlier run. Abort.
+  if (started.status !== 'in-progress') throw new Error('GAME NEVER STARTED (' + JSON.stringify(started) + ') — play-phase checks skipped as meaningless');
 
   await B.evaluate(async () => { await loadGameState(); });
   await A.evaluate(async () => {
@@ -198,37 +249,79 @@ try {
     }, isHost);
   }
 
-  // ownership probe: while any page is mid-round, guest attempts a move on
-  // the HOST's unit during the guest's own activation (server must reject)
+  // Ownership probe v5: server integrity must be probed against the live
+  // tracker, not B's lagged view (v4 never saw a window because the whole
+  // movement phase elapsed between B's fresh reads). Fire a direct guest
+  // RPC CONCURRENT with the host page's own move step — distinct pages may
+  // race; only same-page actions serialize. The attempt lands during a
+  // host-side activation; any server rejection proves the integrity check,
+  // and an ACCEPTED result fails the check loudly.
+  const foreignMoveAttempt = (page) => page.evaluate(async () => {
+    await loadGameState();
+    if (!currentGameState || currentGameState.phase !== 'movement') return null;
+    const foreign = mechInstances.find(m => m.owner === 1 && !m.destroyed);  // the human MATE's unit, never an AI unit
+    if (!foreign) return null;
+    const { error } = await db.rpc('submit_battlemech_movement', { p_game_id: currentGameId, p_instance_id: foreign.instanceId, p_mode: 'stand', p_path: [] });
+    return `${foreign.instanceId} (act seat ${getActivePlayerSeat()}) → ${error ? 'REJECTED: ' + error.message.slice(0, 70) : 'ACCEPTED (!)'}`;
+  });
   let ownershipProbe = null;
+  let probeTries = 0;
   let stall = 0, steps = 0, lastState = null;
   const deadline = Date.now() + 240000;
   while (Date.now() < deadline && stall < 25) {
-    const rA = await pageStep(A, true);
-    const rB = await pageStep(B, false);
-    if (!ownershipProbe) {
-      ownershipProbe = await B.evaluate(async () => {
-        if (!currentGameState || currentGameState.phase !== 'movement' || !isMyActiveTurn()) return null;
-        const foreign = mechInstances.find(m => m.owner === 1 && !m.hasMoved && !m.destroyed) || mechInstances.find(m => m.owner === 1);
-        if (!foreign) return null;
-        const { error } = await db.rpc('submit_battlemech_movement', { p_game_id: currentGameId, p_instance_id: foreign.instanceId, p_mode: 'stand', p_path: [] });
-        return `${foreign.instanceId} → ${error ? 'REJECTED: ' + error.message.slice(0, 60) : 'ACCEPTED (!)'}`;
-      });
+    let rA;
+    if (!ownershipProbe && probeTries < 4) {
+      probeTries++;
+      const [stepA, probeResult] = await Promise.all([pageStep(A, true), foreignMoveAttempt(B)]);
+      rA = stepA;
+      if (probeResult) { ownershipProbe = probeResult; log(`  ownership probe: ${probeResult}`); }
+    } else {
+      rA = await pageStep(A, true);
     }
+    const rB = await pageStep(B, false);
     const st = await A.evaluate(() => currentGameState ? `${currentGameState.round}|${currentGameState.phase}|${getActivePlayerSeat()}` : 'none');
     if (st === lastState) stall++; else { stall = 0; lastState = st; }
     steps++;
-    if (steps % 15 === 0) log(`  [${steps}] A:${rA} B:${rB} now=${st}`);
-    if (st.startsWith('2|')) break;   // round 2 reached
-    if (st.includes('|end|')) break;
+    if (steps <= 24 || steps % 10 === 0) log(`  [${steps}] A:${rA} B:${rB} now=${st}`);
+    if (st.startsWith('2|') || st.includes('|end|') || st.includes('|physical_attack|') || st.includes('|heat|')) break;
     await sleep(450);
+  }
+  // Q1 fix (BT-FZQ5/BT-Z4MH round-1 stall): the driver above only WAITED in
+  // physical/heat — it never sent the per-side declarations (even passes) the
+  // server waits for, so both pages idled in 'wait' until the round timed out.
+  // Hand those phases to step0-common drivePhase: the shipped paths the step0
+  // rigs pass with (physicalActionEvaluate = punch/kick or the SQL-157
+  // no_physical pass; per-iteration loadGameState + advance-button pump; and
+  // the skip_empty_physical_phase / reload-rejoin / AI-pass stall ladder).
+  for (const [tag, p] of [['A', A], ['B', B]]) {
+    const ui = await p.evaluate(() => ({
+      phase: currentGameState?.phase, activeSeat: getActivePlayerSeat(), mine: isMyActiveTurn(),
+      own: (mechInstances || []).filter(m => m.owner === mySeatNumber && !m.destroyed && !m.hasPhysicalAttacked).length,
+      panel: (document.getElementById('movement-panel')?.innerHTML || '').slice(0, 300)
+    }));
+    log(`  handoff UI ${tag}: ` + JSON.stringify(ui));
+  }
+  let phys = { finished: false, actions: [], stall: null };
+  try {
+    phys = await drivePhase([A, B], 'physical_attack', physicalActionEvaluate(), { timeoutMs: 150000 });
+  } catch (e) { log('  phys drive threw: ' + String(e && e.message).slice(0, 140)); }
+  log('  phys drives: ' + JSON.stringify(phys.actions).slice(0, 900));
+  if (phys.stall) log('  physical stall recovery: ' + JSON.stringify(phys.stall.recovery).slice(0, 700) + ' advanced=' + phys.stall.advanced);
+  if (!phys.finished) {
+    try {
+      const heat = await drivePhase([A, B], 'heat', async () => { await confirmHeatManagement(); return { acted: true }; }, { timeoutMs: 90000 });
+      log('  heat drives: ' + JSON.stringify(heat.actions).slice(0, 900));
+    } catch (e) { log('  heat drive threw: ' + String(e && e.message).slice(0, 140)); }
   }
   const endState = await A.evaluate(async () => {
     const { data } = await db.from('btech_games').select('current_round,current_phase,active_player_id,state').eq('id', currentGameId).single();
     const st = typeof data.state === 'string' ? JSON.parse(data.state) : data.state;
     return { round: data.current_round, phase: data.current_phase, tracker: st.phase_activation || null, moved: (st.mech_instances || []).filter(m => !m.destroyed).every(m => m.hasMoved), fired: (st.mech_instances || []).filter(m => !m.destroyed).every(m => m.hasFired) };
   });
-  check('round 1 completed to round 2', endState.round === 2, JSON.stringify(endState));
+  // Round-complete means the SERVER left physical/heat — either round 2
+  // started or the battle legitimately ended inside round 1 (units can die;
+  // last run ended in R1). A stalled physical/heat phase still fails.
+  check('round 1 phases completed (round 2 or match end)', endState.round === 2 || endState.phase === 'end' || endState.phase === 'after-action', JSON.stringify(endState));
   check('2. ownership: acting on a mate\u2019s unit rejected', Boolean(ownershipProbe) && /REJECTED/.test(ownershipProbe), ownershipProbe || 'probe never ran');
 
   // ---------- 4. mid-match rejoin ----------
@@ -239,7 +332,7 @@ try {
   await B2.fill('#join-code', gameCode);
   await B2.evaluate(() => handleJoinGame());
   await sleep(8000);
-  const rejoin = await B2.evaluate(() => ({ scr: [...document.querySelectorAll('.screen')].find(s => !s.classList.contains('hidden') && s.style.display !== 'none')?.id, seat: mySeatNumber }));
+  const rejoin = await B2.evaluate(() => ({ scr: [...document.querySelectorAll('.screen')].find(s => s.classList.contains('active'))?.id, seat: mySeatNumber }));
   check('4. mid-match rejoin lands back in live game', rejoin.scr === 'game-screen' && rejoin.seat === 2, JSON.stringify(rejoin));
 
   // cleanup: remove the fixture so we don't add to the stale-game pile

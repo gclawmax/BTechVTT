@@ -969,13 +969,29 @@ async function executeAIPlan(aiPlan) {
   }
   
   // Execute actions one by one with delays for visual feedback
+  let attemptedAny = false;
+  const unitPhaseFlag = { movement: 'hasMoved', reaction: 'hasReacted', weapon_attack: 'hasFired', physical_attack: 'hasPhysicalAttacked' }[plannedPhase] || null;
   for (const action of aiPlan.actions) {
     await new Promise(resolve => setTimeout(resolve, 1000)); // 1 second delay between actions
     try {
-      if (!(await probeWindow())) {
+      // One fresh server read per action: the coarse column pair AND the
+      // acting unit's own flag. When either has moved on, the plan is a
+      // product of a stale window — abandon/skip instead of firing an RPC
+      // the server will (correctly) reject with 400 noise.
+      const { data: probeRow } = await db.from('btech_games').select('current_phase, active_player_id, state').eq('id', currentGameId).single();
+      if (!probeRow || probeRow.active_player_id !== aiPlan.aiSeatId || probeRow.current_phase !== plannedPhase) {
         logEvent('AI plan abandoned: the activation window moved on before the remaining actions.', 'error');
         break;
       }
+      if (action.instanceId && unitPhaseFlag) {
+        const probeState = typeof probeRow.state === 'string' ? JSON.parse(probeRow.state) : probeRow.state;
+        const probeUnit = ((probeState || {}).mech_instances || []).find(m => m.instanceId === action.instanceId);
+        if (probeUnit && probeUnit[unitPhaseFlag]) {
+          logEvent(`AI skipped a stale action for ${action.instanceId}: the unit already resolved this phase.`, 'system');
+          continue;
+        }
+      }
+      attemptedAny = true;
       const contract = validateAIActionContract(action, aiPlan.phase || currentGameState.phase);
       if (!contract.valid) throw new Error(contract.reason);
       switch (action.type) {
@@ -1027,7 +1043,10 @@ async function executeAIPlan(aiPlan) {
   const decisionFailed = pendingAIDecisionEnvelope?.outcomes?.some(outcome => outcome.status === 'failed');
   completeAIDecision(decisionFailed ? 'failed' : 'completed');
 
-  if (['movement', 'reaction', 'weapon_attack', 'physical_attack', 'heat'].includes(plannedPhase)) await finalizeAIDecisionRecord();
+  // An abandoned plan recorded no decision on the server, so finalize would
+  // only ever earn a 400 ("planned AI decision was not recorded"). Ask the
+  // server to finalize only when at least one action was actually attempted.
+  if (attemptedAny && ['movement', 'reaction', 'weapon_attack', 'physical_attack', 'heat'].includes(plannedPhase)) await finalizeAIDecisionRecord();
   return !decisionFailed;
 }
 
