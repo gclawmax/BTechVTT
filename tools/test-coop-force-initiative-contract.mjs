@@ -50,8 +50,10 @@ check('force-mode button gating exists and is force-aware',
   phases.includes('function forceRollSubmittedThisRound()') && phases.includes('coopPhaseMode(currentGameState)\n    ? forceRollSubmittedThisRound()'));
 
 // cache-buster discipline (CI check 2 would catch drift; pin the intent here)
+// Stamp pin = current series head; bump alongside index.html (host-only AI
+// executor moved the stamp off force-init; that drift WAS the check working).
 check('phases.js cache stamp was bumped for the per-force change',
-  indexHtml.includes('phases.js?v=coop-1b-force-init'));
+  indexHtml.includes('phases.js?v=coop-1b-ai-host-only'));
 check('the string-contract suite is registered in CI',
   ciScript.includes('test-coop-force-initiative-contract.mjs'));
 
