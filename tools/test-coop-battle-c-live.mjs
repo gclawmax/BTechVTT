@@ -27,9 +27,14 @@ const A = await ctxA.newPage();   // tester1, seat 1 (host)
 const B = await ctxB.newPage();   // tester2, seat 2
 
 const errA = [], errB = [];
+const errTag = new Map([[errA, 'A:'], [errB, 'B:']]);
+function attachErrs(p, bag, tag) {
+  errTag.set(bag, tag);
+  p.on('pageerror', e => bag.push(`${tag} PAGEERROR: ${e.message}`));
+  p.on('console', m => { if (m.type() === 'error' || m.type() === 'warning') bag.push(`${tag} CONSOLE: ${m.text()}`); });
+}
 for (const [p, bag] of [[A, errA], [B, errB]]) {
-  p.on('pageerror', e => bag.push('PAGEERROR: ' + e.message));
-  p.on('console', m => { if (m.type() === 'error' || m.type() === 'warning') bag.push('CONSOLE: ' + m.text()); });
+  attachErrs(p, bag, errTag.get(bag));
   // The lobby's ready toggle routes through confirm(); with no handler
   // Playwright auto-DISMISSES dialogs, so every scripted ready-up silently
   // returned without writing anything (the 27 Nov "1:false 2:true 3:true"
@@ -347,6 +352,7 @@ try {
   await ctxB.close();
   const ctxB2 = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const B2 = await ctxB2.newPage();
+  attachErrs(B2, errB, 'B2:');
   await signIn(B2, 'tester2', '123456');
   await B2.fill('#join-code', gameCode);
   await B2.evaluate(() => handleJoinGame());
@@ -369,7 +375,19 @@ try {
     const ph = await A.evaluate(() => currentGameState && currentGameState.phase);
     if (!ph || ph === 'end' || ph === 'after-action') break;
     if (ph === 'initiative') {
-      try { await rollInitiativeFor([A, B2], i => `pump${i}`); } catch (e) { log(`  initiative stall: ${e.message}`); break; }
+      try { await rollInitiativeFor([A, B2], i => `pump${i}`); } catch (e) {
+        // A stalled mid-round initiative is a dead game for real humans (no
+        // button appears to roll). Dump WHO the server is waiting for before
+        // bailing — without this the 60s black hole proves nothing.
+        const idbg = await A.evaluate(() => ({
+          round: currentGameState?.round, pending: currentGameState?.initiative_pending,
+          rolls: currentGameState?.initiative_rolls, attempts: currentGameState?.initiative_attempts,
+          active: currentGameState?.active_player_id,
+          btnA: (() => { const b = document.getElementById('btn-roll-initiative'); return b ? (b.hidden ? 'hidden' : b.disabled ? 'disabled' : 'enabled') : 'none'; })()
+        })).catch(() => null);
+        log(`  initiative stall: ${e.message} :: ${JSON.stringify(idbg)}`);
+        pumpStuck = 99; break;
+      }
       continue;
     }
     if (phaseFactory[ph]) {
