@@ -360,6 +360,46 @@ try {
   const rejoin = await B2.evaluate(() => ({ scr: [...document.querySelectorAll('.screen')].find(s => s.classList.contains('active'))?.id, seat: mySeatNumber }));
   check('4. mid-match rejoin lands back in live game', rejoin.scr === 'game-screen' && rejoin.seat === 2, JSON.stringify(rejoin));
 
+  // ---------- 4c. idle observer (issue #28 display class, opt-in) ----------
+  // A third page joins the LIVE match mid-battle as role 'spectator'
+  // (seat null) and NEVER acts. It keeps a subscription-fed display the
+  // whole fight — the view a watching human has. Whatever it can see
+  // (ledger + gameLog) is dumped at battle end for calibration; only
+  // landing is asserted until the spectator display semantics are known.
+  let O = null;
+  const errO = [];
+  if (process.env.COOP_FULL_BATTLE) {
+    try {
+      const ctxO = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      O = await ctxO.newPage();
+      attachErrs(O, errO, 'O:');
+      await signIn(O, 'tester', '123456');
+      await O.fill('#join-code', gameCode);
+      await O.evaluate(() => handleJoinGame());
+      await sleep(8000);
+      const oState = await O.evaluate(() => ({ scr: [...document.querySelectorAll('.screen')].find(s => s.classList.contains('active'))?.id, seat: mySeatNumber }));
+      // Calibration probe (no dialog handler yet, semantics unknown): warn, don't fail, until the landing cause is nailed.
+      if (oState.scr === 'game-screen' && oState.seat === null) log('  OBSERVER-OK: ' + JSON.stringify(oState));
+      else log('  WARN OBSERVER-LAND: ' + JSON.stringify(oState));
+    } catch (e) { log(`  observer setup failed: ${String(e && e.message || e).slice(0, 140)} — continuing without it`); O = null; }
+  }
+
+  // Detector self-test (COOP_FORCE_WEDGE=1): force heat resolutions from
+  // round 2 on to fail, so a KNOWN wedge must occur. Proof that the 5d
+  // tripwire can fire; without this, green 5d lines are unproven.
+  if (process.env.COOP_FORCE_WEDGE) {
+    await A.evaluate(() => {
+      const orig = resolveAIHeatManagement;
+      window.__wf = 0;
+      resolveAIHeatManagement = async (...a) => {
+        const st = (typeof currentGameState !== 'undefined' && currentGameState) || null;
+        if (st && st.round >= 2 && st.phase === 'heat' && window.__wf < 2) { window.__wf++; throw new Error('forced test failure (wedge fixture)'); }
+        return orig(...a);
+      };
+    });
+    log('  wedge fixture armed: first 2 R2+ heat resolutions throw');
+  }
+
   // ---------- 4b. full-battle drive (EXPERIMENTAL, opt-in) ----------
   // The plain pageStep loop wedged once the product's mid-battle "AI
   // activation paused" fired (FB run 3 Dec: R4 movement, 120s dead wait).
@@ -398,13 +438,13 @@ try {
     const now = await A.evaluate(() => currentGameState && `${currentGameState.round}|${currentGameState.phase}`);
     if (now === pumpLast) pumpStuck++; else { pumpStuck = 0; pumpLast = now; }
   }
-  log(`  battle pump: ${pumpSteps} steps, ended at ${await A.evaluate(() => currentGameState && `${currentGameState.round}|${currentGameState.phase}`)}`);
+  log(`  battle pump: ${pumpSteps} steps, ended at ${await A.evaluate(() => currentGameState && `${currentGameState.round}|${currentGameState.phase}`)} result=${await A.evaluate(() => JSON.stringify((currentGameState && currentGameState.match_result) || 'none'))}`);
   // Wedge tripwire: with the retry fix, a park ('paused after a failed
   // action') means the AI activation wedged AND stayed wedged — a dead
   // table for real humans. Fail loudly wherever it happens, per page.
   {
     const marks = ['paused after a failed action', 'plan abandoned', 'turn aborted'];
-    for (const [tag, pg] of [['host', A], ['guest-rejoin', B2]]) {
+    for (const [tag, pg] of [['host', A], ['guest-rejoin', B2], ...(O && !O.isClosed() ? [['observer', O]] : [])]) {
       const hits = await pg.evaluate(mm => {
         const tail = (typeof gameLog !== 'undefined' && Array.isArray(gameLog) ? gameLog.slice(-140) : [])
           .map(l => JSON.stringify(l));
@@ -412,6 +452,17 @@ try {
       }, marks).catch(() => '');
       check(`5d. no wedge markers (${tag})`, !hits, hits.slice(0, 200));
     }
+  }
+  if (O && !O.isClosed()) {
+    const ov = await O.evaluate(async () => {
+      let rows = 'unreadable';
+      try { const { data, error } = await db.from('btech_combat_events').select('id,event_type,status').eq('game_id', currentGameId); rows = error ? ('ERR ' + error.message.slice(0, 40)) : (Array.isArray(data) ? data.length + ' rows' : 'no-rows'); } catch (e) { rows = 'THROW ' + String(e && e.message).slice(0, 40); }
+      const logTxt = (typeof gameLog !== 'undefined' && Array.isArray(gameLog)) ? gameLog.slice(-160).map(l => JSON.stringify(l)) : [];
+      const phys = logTxt.filter(l => /(punch|kick|physical|Push)/i.test(l) && /(hit|miss|damage|resolved|no attack|passed)/i.test(l));
+      return { rows, logN: logTxt.length, physN: phys.length, sample: phys.slice(0, 2) };
+    }).catch(e => ({ fatal: String(e && e.message || e).slice(0, 80) }));
+    log('  observer view: ' + JSON.stringify(ov).slice(0, 420));
+    if (errO.length) log('  observer console tail: ' + errO.slice(-5).join(' | ').slice(0, 400));
   }
   if (process.env.COOP_FULL_BATTLE) {
     const dbg = await A.evaluate(async () => {
