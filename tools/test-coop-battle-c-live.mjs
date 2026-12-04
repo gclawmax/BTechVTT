@@ -231,13 +231,16 @@ try {
       }
       if (ph === 'weapon_attack') {
         const todo = mine.filter(m => !m.hasFired && m.weaponPhaseStart);
-        if (!todo.length || !todo.length) {
-          // no shots scripted this round: pass by advancing once every unit is done
-          if (mechInstances.filter(m => !m.destroyed).every(m => m.hasFired || m.owner === null)) { await advancePhase(); return 'advance:' + snap(); }
-          const t = todo[0];
-          const { error } = await db.rpc('submit_multi_target_weapon_declaration', { p_game_id: currentGameId, p_attacker_instance_id: t.instanceId, p_target_allocations: [] });
-          await loadGameState();
-          return error ? 'FIREERR:' + error.message.slice(0, 60) : 'fired(pass):' + t.instanceId;
+        if (!todo.length) {
+          // Nothing to declare: either everyone acted, or my unit has no
+          // weapon activation this phase (heat shutdown etc). The old
+          // `!todo.length || !todo.length` typo fell through to
+          // todo[0].instanceId === undefined here — the R5 crash, FB run
+          // 2026-12-04. Once every surviving unit has acted or has no
+          // activation, the host nudges the phase on.
+          const idle = mechInstances.filter(m => !m.destroyed && m.owner !== null).every(m => m.hasFired || !m.weaponPhaseStart);
+          if (idle && isHostPage) { await advancePhase(); return 'advance:' + snap(); }
+          return 'wait-fire:' + snap();
         }
         const t = todo[0];
         const { error } = await db.rpc('submit_multi_target_weapon_declaration', { p_game_id: currentGameId, p_attacker_instance_id: t.instanceId, p_target_allocations: [] });
