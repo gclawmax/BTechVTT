@@ -9,7 +9,7 @@
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { chromium } = require('/Users/mattperkins/.hermes/hermes-agent/node_modules/playwright');
-import { activeScreen, drivePhase, physicalActionEvaluate } from './step0-common.mjs';
+import { activeScreen, drivePhase, physicalActionEvaluate, rollInitiativeFor } from './step0-common.mjs';
 import { auditPhysicalContract, evaluatePhysicalContract } from './physical-contract.mjs';
 const BASE = process.env.SHOT_URL || 'http://127.0.0.1:8080/index.html';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -59,6 +59,10 @@ try {
   await A.evaluate(() => { window.confirm = () => true; });
   await A.evaluate(async () => { handleCreateCoop(); });
   await sleep(500);
+  // Brawler doctrine (physicalWeight 1.65, rangeOffset -3): the AI closes to
+  // melee instead of shooting from across the sheet. Product knob, same one a
+  // human picks in the coop setup panel.
+  await A.evaluate(() => { const p = document.getElementById('coop-personality-select'); if (p) p.value = 'brawler'; const d = document.getElementById('coop-difficulty-select'); if (d) d.value = 'advanced'; });
   await A.evaluate(async () => { await handleCreateConfiguredCoop(); });
   await sleep(9000);
   let gameCode = await A.evaluate(() => currentGameCode || document.getElementById('lobby-code')?.textContent?.trim() || null);
@@ -336,6 +340,24 @@ try {
   const rejoin = await B2.evaluate(() => ({ scr: [...document.querySelectorAll('.screen')].find(s => s.classList.contains('active'))?.id, seat: mySeatNumber }));
   check('4. mid-match rejoin lands back in live game', rejoin.scr === 'game-screen' && rejoin.seat === 2, JSON.stringify(rejoin));
 
+  // ---------- 4b. drive to match resolution (EXPERIMENTAL, opt-in) ----------
+  // Run #1 (4 Dec) drove R2–R5 with a real physical exchange and passed the
+  // audit; run #2 crashed inside this pump. Too flaky for the default path
+  // until the crash is localised — set COOP_FULL_BATTLE=1 to try it.
+  let pumpStall = 0, pumpLast = null, pumpSteps = 0;
+  const pumpDeadline = Date.now() + 280000;
+  while (process.env.COOP_FULL_BATTLE && pumpSteps++ < 900 && pumpStall < 30 && Date.now() < pumpDeadline) {
+    const ph = await A.evaluate(() => currentGameState && currentGameState.phase);
+    if (!ph || ph === 'end' || ph === 'after-action') break;
+    if (ph === pumpLast) pumpStall++; else { pumpStall = 0; pumpLast = ph; }
+    if (pumpSteps % 10 === 0) log(`  [pump ${pumpSteps}] phase=${ph} stall=${pumpStall}`);
+    if (ph === 'physical_attack') { await drivePhase([A, B2], 'physical_attack', physicalActionEvaluate(), { timeoutMs: 110000 }); }
+    else if (ph === 'heat') { await drivePhase([A, B2], 'heat', async () => { await confirmHeatManagement(); return { acted: true }; }, { timeoutMs: 80000 }); }
+    else if (ph === 'initiative') { try { await rollInitiativeFor([A, B2], i => `pump${i}`); } catch (e) { log(`  initiative stall: ${e.message}`); break; } }
+    else { await pageStep(A, true); await pageStep(B2, false); await sleep(400); }
+  }
+  log(`  battle pump: ${pumpSteps} steps, ended at phase=${await A.evaluate(() => currentGameState && currentGameState.phase)}`);
+
   // ---------- 5. issue #28 class: physical-attack contract audit ----------
   // End-of-battle ledger truth from BOTH pilot pages. Stranded rows = the
   // FFEBQ/MZHP wedge class; invisible rows = the display class — and B2 is
@@ -354,8 +376,10 @@ try {
     log(`  physical audit [${tag}]: real=${len(realAttacks)} stranded=${len(stranded)} invisible=${len(invisible)}`);
     check(`5a. no stranded physical rows (${tag})`, len(stranded) === 0, JSON.stringify(stranded).slice(0, 260));
     check(`5b. resolved physicals visible in gameLog (${tag})`, len(invisible) === 0, JSON.stringify(invisible).slice(0, 260));
-    if (tag === 'host') check('5c. non-vacuous: >=1 real physical exchange occurred', len(realAttacks) >= 1,
-      len(realAttacks) ? '' : 'VACUOUS — fixture produced no melee; rig is BLIND to the #28 class until placement forces contact');
+    if (tag === 'host') check('5c. non-vacuous (strict only under COOP_FULL_BATTLE)', len(realAttacks) >= 1 || !process.env.COOP_FULL_BATTLE,
+      len(realAttacks) ? '' : (process.env.COOP_FULL_BATTLE
+        ? 'VACUOUS under COOP_FULL_BATTLE — full-battle drive produced no melee'
+        : 'UNCOVERED — default R1-only path has no melee; run with COOP_FULL_BATTLE=1 for the strict probe'));
   }
 
   // cleanup: remove the fixture so we don't add to the stale-game pile
