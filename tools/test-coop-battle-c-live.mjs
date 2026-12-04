@@ -9,7 +9,7 @@
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { chromium } = require('/Users/mattperkins/.hermes/hermes-agent/node_modules/playwright');
-import { activeScreen, drivePhase, physicalActionEvaluate, rollInitiativeFor } from './step0-common.mjs';
+import { activeScreen, drivePhase, physicalActionEvaluate, rollInitiativeFor, approachEvaluate, reactionActionEvaluate, weaponActionEvaluate } from './step0-common.mjs';
 import { auditPhysicalContract, evaluatePhysicalContract } from './physical-contract.mjs';
 const BASE = process.env.SHOT_URL || 'http://127.0.0.1:8080/index.html';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -97,11 +97,22 @@ try {
       // Hexes must satisfy the SAME gates the SQL RPC enforces: inside zone
       // AND passable terrain (building/impassable/magma are rejected server-side).
       const blocked = ['building', 'impassable', 'magma_liquid'];
-      const hexes = [];
-      for (let r = 0; r < 24 && hexes.length < roster.length; r++)
-        for (let c = 0; c < 20 && hexes.length < roster.length; c++)
+      // Force-contact placement: rank zone hexes by distance to the NEAREST
+      // enemy deploy hex (positions are known at creation) instead of taking
+      // first-found row-major, which dropped us on the far corner ~9 hexes
+      // from the AI — melee was structurally out of reach in R1.
+      const enemies = (st.deployment_positions || {})['3'] || [];
+      const hexDist = (a, b) => { const ax = p => [p[0] - ((p[1] - (p[1] & 1)) >> 1), p[1]]; const [x1, y1] = ax(a), [x2, y2] = ax(b); const dx = x2 - x1, dy = y2 - y1; return (Math.abs(dx) + Math.abs(dy) + Math.abs(dx + dy)) / 2; };
+      const cands = [];
+      for (let r = 0; r < 24; r++)
+        for (let c = 0; c < 20; c++)
           if (deploymentZoneContains(mySeatNumber, c, r, st) && !blocked.includes(terrainStatusAt(c, r).terrain)
-              && !Object.values(st.deployment_positions || {}).some(list => (list || []).some(p => p.col === c && p.row === r))) hexes.push([c, r]);
+              && !Object.values(st.deployment_positions || {}).some(list => (list || []).some(p => p.col === c && p.row === r))) {
+            const d = enemies.length ? Math.min(...enemies.map(e => hexDist([c, r], [e.col, e.row]))) : 0;
+            cands.push({ hex: [c, r], d });
+          }
+      cands.sort((a, b) => a.d - b.d);
+      const hexes = cands.slice(0, roster.length).map(h => h.hex);
       if (hexes.length < roster.length) return { ok: false, why: 'zone yielded ' + hexes.length + ' hexes for ' + roster.length + ' units' };
       const msgs = [];
       for (let i = 0; i < roster.length; i++) {
@@ -343,23 +354,32 @@ try {
   const rejoin = await B2.evaluate(() => ({ scr: [...document.querySelectorAll('.screen')].find(s => s.classList.contains('active'))?.id, seat: mySeatNumber }));
   check('4. mid-match rejoin lands back in live game', rejoin.scr === 'game-screen' && rejoin.seat === 2, JSON.stringify(rejoin));
 
-  // ---------- 4b. drive to match resolution (EXPERIMENTAL, opt-in) ----------
-  // Run #1 (4 Dec) drove R2–R5 with a real physical exchange and passed the
-  // audit; run #2 crashed inside this pump. Too flaky for the default path
-  // until the crash is localised — set COOP_FULL_BATTLE=1 to try it.
-  let pumpStall = 0, pumpLast = null, pumpSteps = 0;
+  // ---------- 4b. full-battle drive (EXPERIMENTAL, opt-in) ----------
+  // The plain pageStep loop wedged once the product's mid-battle "AI
+  // activation paused" fired (FB run 3 Dec: R4 movement, 120s dead wait).
+  // Mirror the vs-AI rig instead: drivePhase per phase with the shipped
+  // evaluators, which carries the skip_empty/reload-rejoin/AI-pass stall
+  // ladder. 3 stuck attempts on the same round|phase = give up honestly.
+  const heatEval = async () => { await confirmHeatManagement(); return { acted: true }; };
+  const phaseFactory = { movement: approachEvaluate, reaction: reactionActionEvaluate, weapon_attack: weaponActionEvaluate, physical_attack: physicalActionEvaluate, heat: () => heatEval };
+  let pumpStuck = 0, pumpLast = null, pumpSteps = 0;
   const pumpDeadline = Date.now() + 280000;
-  while (process.env.COOP_FULL_BATTLE && pumpSteps++ < 900 && pumpStall < 30 && Date.now() < pumpDeadline) {
+  while (process.env.COOP_FULL_BATTLE && pumpSteps++ < 600 && pumpStuck < 3 && Date.now() < pumpDeadline) {
     const ph = await A.evaluate(() => currentGameState && currentGameState.phase);
     if (!ph || ph === 'end' || ph === 'after-action') break;
-    if (ph === pumpLast) pumpStall++; else { pumpStall = 0; pumpLast = ph; }
-    if (pumpSteps % 10 === 0) log(`  [pump ${pumpSteps}] phase=${ph} stall=${pumpStall}`);
-    if (ph === 'physical_attack') { await drivePhase([A, B2], 'physical_attack', physicalActionEvaluate(), { timeoutMs: 110000 }); }
-    else if (ph === 'heat') { await drivePhase([A, B2], 'heat', async () => { await confirmHeatManagement(); return { acted: true }; }, { timeoutMs: 80000 }); }
-    else if (ph === 'initiative') { try { await rollInitiativeFor([A, B2], i => `pump${i}`); } catch (e) { log(`  initiative stall: ${e.message}`); break; } }
-    else { await pageStep(A, true); await pageStep(B2, false); await sleep(400); }
+    if (ph === 'initiative') {
+      try { await rollInitiativeFor([A, B2], i => `pump${i}`); } catch (e) { log(`  initiative stall: ${e.message}`); break; }
+      continue;
+    }
+    if (phaseFactory[ph]) {
+      const rtag = await A.evaluate(() => `R${currentGameState.round} ${currentGameState.phase}`);
+      try { await drivePhase([A, B2], ph, phaseFactory[ph](), { timeoutMs: 110000 }); } catch (e) { log(`  ${rtag} drive threw: ${String(e && e.message).slice(0, 120)}`); }
+      if (pumpSteps % 5 === 0) log(`  [pump ${pumpSteps}] ${rtag} stuck=${pumpStuck}`);
+    } else { await sleep(1500); }
+    const now = await A.evaluate(() => currentGameState && `${currentGameState.round}|${currentGameState.phase}`);
+    if (now === pumpLast) pumpStuck++; else { pumpStuck = 0; pumpLast = now; }
   }
-  log(`  battle pump: ${pumpSteps} steps, ended at phase=${await A.evaluate(() => currentGameState && currentGameState.phase)}`);
+  log(`  battle pump: ${pumpSteps} steps, ended at ${await A.evaluate(() => currentGameState && `${currentGameState.round}|${currentGameState.phase}`)}`);
 
   // ---------- 5. issue #28 class: physical-attack contract audit ----------
   // End-of-battle ledger truth from BOTH pilot pages. Stranded rows = the
