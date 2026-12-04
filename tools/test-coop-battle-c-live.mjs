@@ -431,7 +431,20 @@ try {
       if (pumpSteps % 5 === 0) log(`  [pump ${pumpSteps}] ${rtag} stuck=${pumpStuck}`);
     } else { await sleep(1500); }
     const now = await A.evaluate(() => currentGameState && `${currentGameState.round}|${currentGameState.phase}`);
-    if (now === pumpLast) pumpStuck++; else { pumpStuck = 0; pumpLast = now; }
+    if (now === pumpLast) {
+      pumpStuck++;
+      if (pumpStuck === 3) {
+        // Dead-table snapshot: the R4 FB14 wedge was two sources of truth
+        // disagreeing (btech_games columns vs state.phase_activation). One
+        // line here names which side each page believed.
+        const snap = await A.evaluate(async () => {
+          const { data } = await db.from('btech_games').select('current_phase,active_player_id,status').eq('id', currentGameId).single();
+          return { cols: data, tracker: (typeof currentGameState !== 'undefined' && currentGameState) ? currentGameState.phase_activation : null,
+            myTurn: (typeof isMyActiveTurn === 'function') ? isMyActiveTurn() : null };
+        }).catch(e => 'ERR ' + String(e && e.message).slice(0, 60));
+        log(`  STALL-SNAP stuck=3 at ${now}: ${JSON.stringify(snap).slice(0, 320)}`);
+      }
+    } else { pumpStuck = 0; pumpLast = now; }
   }
   log(`  battle pump: ${pumpSteps} steps, ended at ${await A.evaluate(() => currentGameState && `${currentGameState.round}|${currentGameState.phase}`)} result=${await A.evaluate(() => JSON.stringify((currentGameState && currentGameState.match_result) || 'none'))}`);
   // Wedge tripwire: with the retry fix, a park ('paused after a failed
