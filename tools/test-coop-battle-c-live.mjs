@@ -414,6 +414,20 @@ try {
     if (phaseFactory[ph]) {
       const rtag = await A.evaluate(() => `R${currentGameState.round} ${currentGameState.phase}`);
       try { await drivePhase([A, B2], ph, phaseFactory[ph](), { timeoutMs: 110000 }); } catch (e) { log(`  ${rtag} drive threw: ${String(e && e.message).slice(0, 120)}`); }
+      if (ph === 'movement' || ph === 'physical_attack') {
+        // Melee-encounter trace: minimum enemy distance per live mech after
+        // the phase. If dist 1 never appears, the soak NEVER exercises
+        // physical attacks and 5a/5b pass vacuously (issue #28 untested).
+        const dd = await A.evaluate(() => {
+          const D = (a, b) => {
+            const aq = a.col - (a.row - (a.row & 1)) / 2, arx = a.row, bq = b.col - (b.row - (b.row & 1)) / 2, brx = b.row;
+            return Math.max(Math.abs(aq - bq), Math.abs(arx - brx), Math.abs((-a.col + (a.row - (a.row & 1)) / 2 - a.row) - (-b.col + (b.row - (b.row & 1)) / 2 - b.row)));
+          };
+          const live = (mechInstances || []).filter(m => !m.destroyed);
+          return live.map(m => `${m.instanceId}@${m.col},${m.row} s${m.owner} minD=${(() => { const ds = live.filter(o => o.owner !== m.owner && !o.destroyed).map(o => D(m, o)); return ds.length ? Math.min(...ds) : 'x'; })()}${m.hasPhysicalAttacked ? ' ATT' : ''}`).join(' | ');
+        }).catch(e => 'ERR ' + String(e && e.message).slice(0, 60));
+        log(`  [dists ${rtag}] ${dd}`);
+      }
       if (pumpSteps % 5 === 0) log(`  [pump ${pumpSteps}] ${rtag} stuck=${pumpStuck}`);
     } else { await sleep(1500); }
     const now = await A.evaluate(() => currentGameState && `${currentGameState.round}|${currentGameState.phase}`);
@@ -439,7 +453,12 @@ try {
       const { data } = await db.from('btech_games').select('state').eq('id', currentGameId).single();
       const st = typeof data.state === 'string' ? JSON.parse(data.state) : data.state;
       const logs = st.phase_log || st.event_log || st.log || [];
-      return { keys: Object.keys(st), aes: st.ai_evaluation_seat, lastTracker: (st.phase_activation || []).slice(-4), lastLogs: logs.slice(-30) };
+      // phase_activation is NOT an array server-side — cap shape, don't assume it.
+      const pa = st.phase_activation;
+      const shrunk = v => JSON.parse(JSON.stringify(v, (k, x) => typeof x === 'string' && x.length > 60 ? x.slice(0, 60) : x));
+      return { keys: Object.keys(st), phase: st.phase, round: st.round, active: st.active_player_id,
+        paType: Array.isArray(pa) ? 'array' : (pa && typeof pa), pa: shrunk(pa ?? null),
+        lastLogs: shrunk(logs.slice(-30)) };
     });
     log('  AIdbg: ' + JSON.stringify(dbg).slice(0, 1800));
   }
