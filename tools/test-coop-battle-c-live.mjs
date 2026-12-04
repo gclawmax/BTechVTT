@@ -10,6 +10,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { chromium } = require('/Users/mattperkins/.hermes/hermes-agent/node_modules/playwright');
 import { activeScreen, drivePhase, physicalActionEvaluate } from './step0-common.mjs';
+import { auditPhysicalContract, evaluatePhysicalContract } from './physical-contract.mjs';
 const BASE = process.env.SHOT_URL || 'http://127.0.0.1:8080/index.html';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const failures = [];
@@ -334,6 +335,28 @@ try {
   await sleep(8000);
   const rejoin = await B2.evaluate(() => ({ scr: [...document.querySelectorAll('.screen')].find(s => s.classList.contains('active'))?.id, seat: mySeatNumber }));
   check('4. mid-match rejoin lands back in live game', rejoin.scr === 'game-screen' && rejoin.seat === 2, JSON.stringify(rejoin));
+
+  // ---------- 5. issue #28 class: physical-attack contract audit ----------
+  // End-of-battle ledger truth from BOTH pilot pages. Stranded rows = the
+  // FFEBQ/MZHP wedge class; invisible rows = the display class — and B2 is
+  // the REJOINED page, so its gameLog comes from loadResolvedPhysicalEvents
+  // on resume, the exact path that hid physical results while the engine
+  // worked. Non-vacuous rule: a battle with zero physical exchanges proves
+  // nothing about this class, so it must not read as coverage (C4 doctrine).
+  await sleep(1200);
+  const len = x => Array.isArray(x) ? x.length : (x ? 1 : 0);
+  const audits = {};
+  for (const [tag, pg] of [['host', A], ['guest-rejoin', B2]]) {
+    const au = await auditPhysicalContract(pg).catch(e => ({ error: String(e && e.message || e) }));
+    audits[tag] = au;
+    if (!au || au.error) { check(`5. physical audit ran (${tag})`, false, (au && au.error) || 'no context'); continue; }
+    const { stranded, realAttacks, invisible } = evaluatePhysicalContract(au);
+    log(`  physical audit [${tag}]: real=${len(realAttacks)} stranded=${len(stranded)} invisible=${len(invisible)}`);
+    check(`5a. no stranded physical rows (${tag})`, len(stranded) === 0, JSON.stringify(stranded).slice(0, 260));
+    check(`5b. resolved physicals visible in gameLog (${tag})`, len(invisible) === 0, JSON.stringify(invisible).slice(0, 260));
+    if (tag === 'host') check('5c. non-vacuous: >=1 real physical exchange occurred', len(realAttacks) >= 1,
+      len(realAttacks) ? '' : 'VACUOUS — fixture produced no melee; rig is BLIND to the #28 class until placement forces contact');
+  }
 
   // cleanup: remove the fixture so we don't add to the stale-game pile
   if (!failures.length) {
