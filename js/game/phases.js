@@ -14,6 +14,9 @@ let autoAdvanceAfterAi = localStorage.getItem(AUTO_ADVANCE_AI_STORAGE_KEY) === '
 let autoAdvanceRetryTimer = null;
 let scheduledAiTurnKey = null;
 let failedAiTurnKey = null;
+// Retries per activation key (see scheduleActiveAiTurn). Keyed so a new
+// activation always starts with a full budget.
+const aiActivationRetries = new Map();
 let myInitiativePlayerId = null;
 const roundOneAmmoChoices = {};
 const roundOneAmmoPrompted = new Set();
@@ -471,8 +474,21 @@ function scheduleActiveAiTurn() {
     updateAdvanceButtonState();
     if (aiCompleted) await autoAdvanceAfterAiTurn();
     else {
-      failedAiTurnKey = turnKey;
-      logEvent('AI activation paused after a failed action. It will not retry until the match state changes or the game is reloaded.', 'error');
+      // A parked activation has NO server-side escape: nothing else ever
+      // submits for that unit, so the table sits dead until someone
+      // reloads. The failures that land here are mirror/window races
+      // (wake 500ms into an activation the fast table already moved on
+      // from), and aiTurnHandler re-reads server truth first — so a
+      // bounded retry on a fresh mirror recovers those. After the cap we
+      // park as before; escaping a genuinely wedged activation needs
+      // server-side activation-pass support (SQL follow-up, issue #28).
+      const n = (aiActivationRetries.get(turnKey) || 0) + 1;
+      aiActivationRetries.set(turnKey, n);
+      if (n <= 2) setTimeout(() => scheduleActiveAiTurn(), 750);
+      else {
+        failedAiTurnKey = turnKey;
+        logEvent('AI activation paused after a failed action. It will not retry until the match state changes or the game is reloaded.', 'error');
+      }
     }
   }, 500);
 }
