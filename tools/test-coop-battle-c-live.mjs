@@ -29,7 +29,7 @@ const B = await ctxB.newPage();   // tester2, seat 2
 const errA = [], errB = [];
 for (const [p, bag] of [[A, errA], [B, errB]]) {
   p.on('pageerror', e => bag.push('PAGEERROR: ' + e.message));
-  p.on('console', m => { if (m.type() === 'error') bag.push('CONSOLE: ' + m.text()); });
+  p.on('console', m => { if (m.type() === 'error' || m.type() === 'warning') bag.push('CONSOLE: ' + m.text()); });
   // The lobby's ready toggle routes through confirm(); with no handler
   // Playwright auto-DISMISSES dialogs, so every scripted ready-up silently
   // returned without writing anything (the 27 Nov "1:false 2:true 3:true"
@@ -365,6 +365,7 @@ try {
   let pumpStuck = 0, pumpLast = null, pumpSteps = 0;
   const pumpDeadline = Date.now() + 280000;
   while (process.env.COOP_FULL_BATTLE && pumpSteps++ < 600 && pumpStuck < 3 && Date.now() < pumpDeadline) {
+    if (A.isClosed() || B2.isClosed()) { log('  pump: a page closed — bailing honestly'); break; }
     const ph = await A.evaluate(() => currentGameState && currentGameState.phase);
     if (!ph || ph === 'end' || ph === 'after-action') break;
     if (ph === 'initiative') {
@@ -380,6 +381,15 @@ try {
     if (now === pumpLast) pumpStuck++; else { pumpStuck = 0; pumpLast = now; }
   }
   log(`  battle pump: ${pumpSteps} steps, ended at ${await A.evaluate(() => currentGameState && `${currentGameState.round}|${currentGameState.phase}`)}`);
+  if (process.env.COOP_FULL_BATTLE) {
+    const dbg = await A.evaluate(async () => {
+      const { data } = await db.from('btech_games').select('state').eq('id', currentGameId).single();
+      const st = typeof data.state === 'string' ? JSON.parse(data.state) : data.state;
+      const logs = st.phase_log || st.event_log || st.log || [];
+      return { keys: Object.keys(st), aes: st.ai_evaluation_seat, lastTracker: (st.phase_activation || []).slice(-4), lastLogs: logs.slice(-30) };
+    });
+    log('  AIdbg: ' + JSON.stringify(dbg).slice(0, 1800));
+  }
 
   // ---------- 5. issue #28 class: physical-attack contract audit ----------
   // End-of-battle ledger truth from BOTH pilot pages. Stranded rows = the
