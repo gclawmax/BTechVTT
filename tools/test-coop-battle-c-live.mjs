@@ -458,7 +458,17 @@ try {
           .map(l => JSON.stringify(l));
         return mm.filter(m => tail.some(l => l.includes(m))).join(' | ');
       }, marks).catch(() => '');
-      check(`5d. no wedge markers (${tag})`, !hits, hits.slice(0, 200));
+      if (hits) {
+        // Dead-table evidence, captured whenever a wedge marker shows —
+        // FB14/16/17 proved stalls are intermittent, so any wedge run must
+        // self-report who the server was waiting on, not just that it died.
+        const snap = await pg.evaluate(async () => {
+          const { data } = await db.from('btech_games').select('current_phase,active_player_id,status').eq('id', currentGameId).single();
+          return { cols: data, turn: (typeof isMyActiveTurn === 'function') ? isMyActiveTurn() : null };
+        }).catch(() => null);
+        log(`  WEDGE-SNAP (${tag}): ${JSON.stringify(snap).slice(0, 300)}`);
+      }
+      check(`5d. no wedge markers (${tag})`, !hits, hits.slice(0, 460));
     }
   }
   if (process.env.COOP_FULL_BATTLE) {
