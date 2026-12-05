@@ -391,7 +391,7 @@ try {
   const phaseFactory = { movement: approachEvaluate, reaction: reactionActionEvaluate, weapon_attack: weaponActionEvaluate, physical_attack: physicalActionEvaluate, heat: () => heatEval };
   let pumpStuck = 0, pumpLast = null, pumpSteps = 0;
   const pumpDeadline = Date.now() + (process.env.COOP_PUMP_MS ? Number(process.env.COOP_PUMP_MS) : 420000);
-  while (process.env.COOP_FULL_BATTLE && pumpSteps++ < 600 && pumpStuck < 3 && Date.now() < pumpDeadline) {
+  while (process.env.COOP_FULL_BATTLE && pumpSteps++ < 600 && pumpStuck < 4 && Date.now() < pumpDeadline) {
     if (A.isClosed() || B2.isClosed()) { log('  pump: a page closed — bailing honestly'); break; }
     const ph = await A.evaluate(() => currentGameState && currentGameState.phase);
     if (!ph || ph === 'end' || ph === 'after-action') break;
